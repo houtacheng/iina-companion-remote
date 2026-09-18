@@ -40,6 +40,8 @@ function showController() {
   // window, becomes the frontmost IINA window.
   setTimeout(() => { if (controllerVisible) { standaloneWindow.open(); updateController(); } }, 250);
 }
+function hideController() { standaloneWindow.close(); controllerVisible = false; }
+function toggleController() { if (controllerVisible) hideController(); else showController(); }
 function library() {
   const folder = String(preferences.get("mediaFolder") || "").trim().replace(/\/$/, "");
   if (!folder) return { folder:"", files:[], error:null };
@@ -53,13 +55,23 @@ function library() {
   } catch (error) { return { folder, files:[], error:String(error && error.message ? error.message : error) }; }
 }
 function playerList() { return Object.keys(players).map((id) => ({ id, label:players[id].label || `視窗 ${id}`, state:players[id].state })); }
-function updateController() { try { standaloneWindow.postMessage("snapshot", { players:playerList(), selectedPlayerId:lastPlayerID, library:library() }); } catch (_error) {} }
+function updateController() {
+  try {
+    standaloneWindow.postMessage("snapshot", { players:playerList(), selectedPlayerId:lastPlayerID, library:library() });
+    standaloneWindow.postMessage("controller-shortcut", { shortcut:String(preferences.get("controllerShortcut") || "").trim() });
+  } catch (_error) {}
+}
 function publishList() { listPending = false; broadcast({ type:"players", players:playerList() }); updateController(); }
 function scheduleList() { if (!listPending) { listPending = true; setTimeout(publishList, 100); } }
 function forward(message, connection) {
   const args = message.args || {}, target = String(args.playerId || lastPlayerID || "");
   if (!target || !players[target]) { if (connection) send(connection, { type:"error", requestId:message.requestId || null, error:{ code:"no_player", message:"No target player window" } }); return; }
-  global.postMessage(target, "player-command", { command:message.command, args, requestId:message.requestId || null });
+  const player = players[target];
+  const payload = { command:message.command, args, requestId:message.requestId || null, targetPlayerKey:player.playerKey || null };
+  global.postMessage(player.nativeId == null ? null : player.nativeId, "player-command", payload);
+}
+function discoverPlayers() {
+  try { global.postMessage(null, "player-discovery", {}); } catch (error) { console.warn(`Player discovery failed: ${String(error)}`); }
 }
 function handle(connection, message) {
   if (!clients[connection]) return;
@@ -78,7 +90,7 @@ function handle(connection, message) {
     const operation = String((message.args || {}).operation || "toggle");
     const show = operation === "show" || (operation === "toggle" && !controllerVisible);
     if (show) showController();
-    else { standaloneWindow.close(); controllerVisible = false; }
+    else hideController();
     send(connection, { type:"command_result", requestId:message.requestId || null, ok:true, controllerVisible, controllerCompact });
   }
   else if (message.type === "command" && message.command === "controller_mode") {
@@ -107,7 +119,7 @@ function drainPlayers() {
   if (item) {
     const id = item.id, data = item.data || {};
     if (item.kind === "state") {
-      const fresh = !players[id]; players[id] = { label:String(data.label || ""), state:data.state || {} }; if (!lastPlayerID || !players[lastPlayerID]) lastPlayerID = id;
+      const fresh = !players[id]; players[id] = { label:String(data.label || ""), state:data.state || {}, playerKey:String(data.playerKey || ""), nativeId:item.nativeId }; if (!lastPlayerID || !players[lastPlayerID]) lastPlayerID = id;
       broadcast({ type:"state", requestId:null, playerId:id, state:data.state || {} });
       try { standaloneWindow.postMessage("player-state", { playerId:id, label:players[id].label, state:players[id].state }); } catch (_error) {}
       if (fresh) scheduleList();
@@ -120,9 +132,10 @@ function drainPlayers() {
   if (playerQueue.length) { playerActive = true; setTimeout(drainPlayers, 10); }
 }
 function queuePlayer(kind, data, playerID) {
-  const id = String(playerID);
+  const nativeId = playerID == null ? null : playerID;
+  const id = nativeId == null ? String((data || {}).playerKey || (data || {}).label || "default-player") : String(nativeId);
   if (kind === "state") { for (let i = playerQueue.length - 1; i >= 0; i -= 1) if (playerQueue[i].kind === "state" && playerQueue[i].id === id) { playerQueue[i].data = data; return; } }
-  playerQueue.push({ kind, data, id }); if (!playerActive) { playerActive = true; setTimeout(drainPlayers, 0); }
+  playerQueue.push({ kind, data, id, nativeId }); if (!playerActive) { playerActive = true; setTimeout(drainPlayers, 0); }
 }
 global.onMessage("player-state", (data,id) => queuePlayer("state",data,id));
 global.onMessage("player-result", (data,id) => queuePlayer("result",data,id));
@@ -134,13 +147,26 @@ ws.onMessage((connection,raw) => { try { queueInbound(connection, JSON.parse(raw
 standaloneWindow.loadFile("controller.html");
 standaloneWindow.setProperty({ title:"IINA Remote Controller", resizable:true, hudWindow:true, fullSizeContentView:false, hideTitleBar:false });
 standaloneWindow.setFrame(1120, 760);
-standaloneWindow.onMessage("ready", () => { controllerVisible = true; updateController(); });
+standaloneWindow.onMessage("ready", (data) => { controllerVisible = data && data.visible === true; updateController(); });
 standaloneWindow.onMessage("refresh", updateController);
 standaloneWindow.onMessage("controller-mode", (data) => { controllerCompact = data.compact === true; standaloneWindow.setFrame(controllerCompact ? 470 : 1120, controllerCompact ? 317 : 760); });
 standaloneWindow.onMessage("controller-closed", () => { controllerVisible = false; });
+standaloneWindow.onMessage("controller-visibility", (data) => { controllerVisible = data && data.visible === true; });
+standaloneWindow.onMessage("toggle-controller", toggleController);
 standaloneWindow.onMessage("select-player", (data) => { const id = String(data.playerId || ""); if (players[id]) lastPlayerID = id; updateController(); });
 standaloneWindow.onMessage("command", (data) => forward({ command:data.command, args:{ ...(data.args || {}), playerId:data.playerId || lastPlayerID }, requestId:`controller-${Date.now()}` }, null));
-menu.addItem(menu.item("開啟 Remote Controller…", showController, { keyBinding:"Meta+Shift+R" }));
+const controllerShortcut = String(preferences.get("controllerShortcut") || "").trim();
+try {
+  menu.addItem(menu.item("顯示／隱藏 Remote Controller", toggleController, controllerShortcut ? { keyBinding:controllerShortcut } : {}));
+} catch (error) {
+  console.warn(`Invalid controller shortcut '${controllerShortcut}': ${String(error)}`);
+  menu.addItem(menu.item("顯示／隱藏 Remote Controller", toggleController));
+}
+menu.addItem(menu.item("重新偵測播放視窗", discoverPlayers));
+discoverPlayers();
+setTimeout(discoverPlayers, 500);
+setTimeout(discoverPlayers, 1500);
+setTimeout(discoverPlayers, 3000);
 
 const configuredPort = Number(preferences.get("port"));
 getToken(); ws.createServer({ port:Number.isInteger(configuredPort) && configuredPort > 0 && configuredPort < 65536 ? configuredPort : 19190 }); ws.startServer();

@@ -7,6 +7,10 @@
       label { display: block; margin-bottom: 4px; }
       input[type="text"] { width: 100%; box-sizing: border-box; }
       input[type="number"] { width: 100px; }
+      .shortcut-row { display: flex; gap: 8px; align-items: center; }
+      .shortcut-row input { flex: 1; }
+      .shortcut-row button { white-space: nowrap; }
+      #record-shortcut.recording { color: #fff; background: #d55b45; }
       code { user-select: all; }
     </style>
   </head>
@@ -24,6 +28,17 @@
     <div class="pref-section">
       <label for="interval">狀態更新間隔（毫秒）</label>
       <input id="interval" type="number" min="250" max="5000" step="50" data-type="int" data-pref-key="stateInterval" />
+    </div>
+    <div class="pref-section">
+      <label for="controller-shortcut">顯示／隱藏 Remote Controller 快捷鍵</label>
+      <div class="shortcut-row">
+        <input id="controller-shortcut" type="text" data-pref-key="controllerShortcut" placeholder="尚未設定" readonly />
+        <button id="record-shortcut" type="button">錄製快捷鍵</button>
+        <button id="clear-shortcut" type="button">清除</button>
+      </div>
+      <p class="small secondary pref-help">
+        按下「錄製快捷鍵」後直接按組合鍵，按 Esc 可取消。變更後請重新啟動 IINA。
+      </p>
     </div>
     <div class="pref-section">
       <label for="media-folder">媒體資料夾</label>
@@ -45,5 +60,62 @@
       連線網址：<code>ws://這台 Mac 的 IP:19190</code><br />
       目前僅提供 ws://，請只在可信任的區域網路或 VPN 中使用。
     </p>
+    <script>
+      (() => {
+        const field = document.getElementById('controller-shortcut');
+        const recordButton = document.getElementById('record-shortcut');
+        const clearButton = document.getElementById('clear-shortcut');
+        let recording = false;
+
+        const save = (value) => {
+          field.value = value;
+          field.dispatchEvent(new Event('input', { bubbles: true }));
+          field.dispatchEvent(new Event('change', { bubbles: true }));
+        };
+        const stopRecording = () => {
+          recording = false;
+          recordButton.textContent = '錄製快捷鍵';
+          recordButton.classList.remove('recording');
+        };
+        const beginRecording = () => {
+          recording = true;
+          recordButton.textContent = '請按下快捷鍵…';
+          recordButton.classList.add('recording');
+          recordButton.blur();
+        };
+        const keyName = (event) => {
+          const names = {
+            ' ': 'SPACE', Enter: 'ENTER', Tab: 'TAB', Backspace: 'BS', Delete: 'DEL',
+            ArrowUp: 'UP', ArrowDown: 'DOWN', ArrowLeft: 'LEFT', ArrowRight: 'RIGHT',
+            Home: 'HOME', End: 'END', PageUp: 'PGUP', PageDown: 'PGDWN'
+          };
+          if (names[event.key]) return names[event.key];
+          if (/^F(?:[1-9]|1[0-9]|2[0-4])$/.test(event.key)) return event.key;
+          if (event.key.length === 1) return event.key.toUpperCase();
+          return '';
+        };
+
+        recordButton.addEventListener('click', () => recording ? stopRecording() : beginRecording());
+        clearButton.addEventListener('click', () => { stopRecording(); save(''); });
+        window.addEventListener('keydown', (event) => {
+          if (!recording) return;
+          event.preventDefault();
+          event.stopPropagation();
+          if (event.key === 'Escape') { stopRecording(); return; }
+          if (['Meta', 'Control', 'Alt', 'Shift', 'CapsLock', 'Fn'].includes(event.key)) return;
+          const key = keyName(event);
+          if (!key) return;
+          const parts = [];
+          if (event.metaKey) parts.push('Meta');
+          if (event.ctrlKey) parts.push('Ctrl');
+          if (event.altKey) parts.push('Alt');
+          if (event.shiftKey) parts.push('Shift');
+          parts.push(key);
+          save(parts.join('+'));
+          stopRecording();
+        }, true);
+        window.addEventListener('blur', stopRecording);
+      })();
+    </script>
   </body>
 </html>

@@ -1,6 +1,6 @@
 /* global iina, setInterval, setTimeout */
 
-const { core, event, file, global, mpv, playlist, preferences, console } = iina;
+const { core, event, file, global, menu, mpv, playlist, preferences, console } = iina;
 
 let playbackFinished = false;
 let seekToStartOnNextFile = false;
@@ -9,7 +9,27 @@ let playbackMode = "auto_next";
 let commandQueue = [];
 let commandQueueActive = false;
 let lastPlaylistNavigation = 0;
+const playerKey = `player-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+let mainMenuStatus = null, mainMenuSignature = "";
 let details = { audioTracks: [], subtitleTracks: [], playlistItems: [], chapters: [], screens: [], videoInfo: "" };
+
+function installMainMenu() {
+  menu.addItem(menu.separator());
+  mainMenuStatus = menu.item("目前視窗：外掛已載入", null, { enabled:false });
+  menu.addItem(mainMenuStatus);
+  [
+    menu.item("播放／暫停", () => runCommand("toggle_play_pause", {})),
+    menu.item("停止", () => runCommand("stop", {})),
+    menu.item("上一個", () => runCommand("playlist_previous", {})),
+    menu.item("下一個", () => runCommand("playlist_next", {})),
+    menu.item("後退 10 秒", () => runCommand("seek_relative", { seconds:-10 })),
+    menu.item("前進 10 秒", () => runCommand("seek_relative", { seconds:10 })),
+    menu.item("靜音／取消靜音", () => runCommand("toggle_mute", {})),
+    menu.item("切換全螢幕", () => runCommand("toggle_fullscreen", {}))
+  ].forEach((item) => menu.addItem(item));
+}
+
+try { installMainMenu(); } catch (error) { console.warn(`Companion Remote menu setup failed: ${String(error)}`); }
 
 function randomToken() {
   let value = "";
@@ -99,6 +119,11 @@ function safeRead(read, fallback) {
   }
 }
 
+function safeOn(eventName, handler) {
+  try { event.on(eventName, handler); }
+  catch (error) { console.warn(`Companion Remote event '${eventName}' unavailable: ${String(error)}`); }
+}
+
 function refreshDetails() {
   const audioTracks = safeRead(() => core.audio.tracks, []).map((track) => ({ id: track.id, label: track.formattedTitle || track.title || track.lang || `Audio ${track.id}`, language: track.lang || "", codec: track.codec || "" }));
   const subtitleTracks = safeRead(() => core.subtitle.tracks, []).map((track) => ({ id: track.id, label: track.formattedTitle || track.title || track.lang || `Subtitle ${track.id}`, language: track.lang || "", codec: track.codec || "" }));
@@ -173,7 +198,24 @@ function currentState() {
 }
 
 function publishState() {
-  global.postMessage("player-state", { label: global.getLabel(), state: currentState() });
+  try {
+    const state = currentState();
+    const label = safeRead(() => global.getLabel(), "") || state.title || state.filename || "IINA 播放視窗";
+    global.postMessage("player-state", { playerKey, label, state });
+    refreshMainMenu(state);
+  } catch (error) {
+    console.warn(`Companion Remote state publish failed: ${String(error && error.message ? error.message : error)}`);
+  }
+}
+
+function refreshMainMenu(state) {
+  if (!mainMenuStatus) return;
+  const label = String(state.title || state.filename || "尚未載入媒體");
+  const signature = `${label}|${state.idle ? "0" : "1"}`;
+  if (signature === mainMenuSignature) return;
+  mainMenuSignature = signature;
+  mainMenuStatus.title = `目前視窗：${label}`;
+  menu.forceUpdate();
 }
 
 function requireString(value, name) {
@@ -381,10 +423,10 @@ function runCommand(command, args) {
 function handleCommand(message) {
   try {
     runCommand(message.command, message.args || {});
-    setTimeout(() => global.postMessage("player-result", { type: "command_result", requestId: message.requestId || null, ok: true, state: currentState() }), 20);
+    setTimeout(() => global.postMessage("player-result", { playerKey, type: "command_result", requestId: message.requestId || null, ok: true, state: currentState() }), 20);
   } catch (error) {
     console.warn(`Companion Remote command failed: ${error}`);
-    setTimeout(() => global.postMessage("player-result", { type: "command_result", requestId: message.requestId || null, ok: false, error: String(error && error.message ? error.message : error), state: currentState() }), 20);
+    setTimeout(() => global.postMessage("player-result", { playerKey, type: "command_result", requestId: message.requestId || null, ok: false, error: String(error && error.message ? error.message : error), state: currentState() }), 20);
   }
 }
 
@@ -395,10 +437,12 @@ function drainCommands() {
   if (commandQueue.length) { commandQueueActive = true; setTimeout(drainCommands, 25); }
 }
 global.onMessage("player-command", (message) => {
+  if (message.targetPlayerKey && message.targetPlayerKey !== playerKey) return;
   commandQueue.push(message);
   if (!commandQueueActive) { commandQueueActive = true; setTimeout(drainCommands, 0); }
 });
-event.on("iina.window-did-close", () => global.postMessage("player-closed", {}));
+global.onMessage("player-discovery", () => { refreshDetails(); publishState(); });
+safeOn("iina.window-did-close", () => global.postMessage("player-closed", { playerKey }));
 
 [
   "mpv.pause.changed",
@@ -408,9 +452,9 @@ event.on("iina.window-did-close", () => global.postMessage("player-closed", {}))
   "mpv.end-file",
   "iina.window-fs.changed",
   "iina.pip.changed",
-].forEach((eventName) => event.on(eventName, publishState));
+].forEach((eventName) => safeOn(eventName, publishState));
 
-event.on("iina.file-started", () => {
+safeOn("iina.file-started", () => {
   playbackFinished = false;
   if (seekToStartOnNextFile) {
     seekToStartOnNextFile = false;
@@ -422,11 +466,11 @@ event.on("iina.file-started", () => {
   publishState();
 });
 
-event.on("iina.file-loaded", () => { refreshDetails(); publishState(); });
-event.on("mpv.track-list.changed", () => { refreshDetails(); publishState(); });
-event.on("mpv.playlist-count.changed", () => { refreshDetails(); publishState(); });
+safeOn("iina.file-loaded", () => { refreshDetails(); publishState(); });
+safeOn("mpv.track-list.changed", () => { refreshDetails(); publishState(); });
+safeOn("mpv.playlist-count.changed", () => { refreshDetails(); publishState(); });
 
-event.on("mpv.eof-reached.changed", () => {
+safeOn("mpv.eof-reached.changed", () => {
   if (!safeRead(() => mpv.getFlag("eof-reached"), false)) return;
   playbackFinished = true;
   publishState();
@@ -441,6 +485,5 @@ const stateInterval = Number.isFinite(configuredInterval)
   : 500;
 setInterval(publishState, stateInterval);
 
-setPlaybackMode(playbackMode);
 refreshDetails();
 publishState();

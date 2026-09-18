@@ -38,6 +38,26 @@ Controller or switch it between full and compact layouts.
 Version 0.5.3 activates IINA before showing the Remote Controller, allowing Companion to bring the
 controller to the foreground while another macOS application is active.
 
+Version 0.6 adds a customizable IINA-global shortcut for showing or hiding the Remote Controller.
+Configure it in the plugin settings using IINA/mpv key-binding syntax, then restart IINA.
+
+Version 0.6.1 replaces manual shortcut text entry with an interactive keyboard shortcut recorder.
+
+Version 0.6.2 prevents WebView shortcuts such as Command-Shift-R from reloading the controller and
+keeps the controller visibility state synchronized when its window is closed manually.
+
+Version 0.7 adds playback controls to IINA's macOS Plugin menu: play/pause, stop, previous/next,
+seek backward/forward, mute, fullscreen, and Remote Controller visibility.
+
+Version 0.7.1 safely registers ordinary IINA playback windows that do not have a custom global label,
+and adds automatic plus manual player discovery for already-open windows.
+
+Version 0.7.2 gives every player a fallback identifier and places playback menu actions in each player
+entry, so the macOS menu directly controls the focused IINA window without global registration.
+
+Version 0.7.3 installs player-local menu controls before media initialization and no longer writes mpv
+loop/keep-open properties at startup, preventing an early property error from disabling the main entry.
+
 ## Browser smoke test
 
 Open `tools/test-client.html` in a browser on the IINA Mac, enter the pairing token, connect, and try the buttons. Some browsers expose IINA's UTF-8 response frames as binary blobs; the future Companion module will handle both binary and text frames.
