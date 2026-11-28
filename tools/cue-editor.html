@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="utf-8">
+<title>IINA 段落編輯器</title>
+<style>
+  :root { color-scheme: light dark; font: 16px system-ui; }
+  body { max-width: 760px; margin: 32px auto; padding: 0 16px; }
+  fieldset { display: flex; flex-wrap: wrap; gap: 12px; margin: 12px 0; }
+  label { display: inline-grid; gap: 4px; }
+  input, button { font: inherit; padding: 5px; }
+  input.short { width: 105px; }
+</style>
+<h1>IINA 段落編輯器</h1>
+<p>時間格式為 MM:SS 或 H:MM:SS，可加小數。將下載的 CUE 存在媒體旁邊，例如 movie.mp4.cue。</p>
+<label>媒體檔名（含副檔名） <input id="filename" placeholder="movie.mp4"></label>
+<p><label>匯入 UTF-8 CUE <input id="import" type="file" accept=".cue"></label></p>
+<div id="segments"></div>
+<button id="add">新增段落</button>
+<button id="save">下載 CUE</button>
+<p id="status" role="status"></p>
+<script src="../entries/cue.js"></script>
+<script>
+  const byId = (id) => document.getElementById(id);
+  const rows = byId("segments");
+  const filename = byId("filename");
+  const status = byId("status");
+
+  function add(title = "", start = "", end = "") {
+    const row = document.createElement("fieldset");
+    row.innerHTML = '<legend></legend><label>名稱<input></label><label>開始<input class="short"></label><label>結束<input class="short"></label><button type="button">移除</button>';
+    const inputs = row.querySelectorAll("input");
+    [title, start, end].forEach((value, index) => { inputs[index].value = value; });
+    row.querySelector("button").onclick = () => { row.remove(); renumber(); };
+    rows.append(row);
+    renumber();
+  }
+
+  function renumber() {
+    Array.from(rows.children).forEach((row, index) => {
+      row.querySelector("legend").textContent = `第 ${index + 1} 段`;
+    });
+  }
+
+  function frames(value) {
+    const match = /^(?:(\d+):)?(\d+):([0-5]\d(?:\.\d+)?)$/.exec(value.trim());
+    if (!match) throw new Error(`無效的時間：${value}`);
+    const result = Math.round((Number(match[1] || 0) * 3600 + Number(match[2]) * 60 + Number(match[3])) * 75);
+    if (!Number.isSafeInteger(result)) throw new Error("時間超出範圍");
+    return result;
+  }
+
+  function display(value) {
+    if (value === null) return "";
+    const [minutes, seconds] = SegmentCue.stamp(value).split(":");
+    const fraction = (value % 75 / 75).toFixed(3).slice(1).replace(/0+$/, "");
+    return `${minutes}:${seconds}${fraction === "." ? "" : fraction}`;
+  }
+
+  byId("add").onclick = () => add();
+  byId("import").onchange = async (event) => {
+    const selected = event.target.files[0];
+    if (!selected) return;
+    try {
+      const cue = SegmentCue.parse(await selected.text());
+      filename.value = cue.filename;
+      rows.replaceChildren();
+      for (const track of cue.tracks) add(track.title, display(track.start), display(track.end));
+      status.textContent = "已匯入。若末段沒有結束時間，播放時會使用媒體總長。";
+    } catch (error) { status.textContent = error.message; }
+    event.target.value = "";
+  };
+  byId("save").onclick = () => {
+    try {
+      const name = filename.value.trim();
+      if (!name || /[/\\"\r\n]/.test(name)) throw new Error("請輸入單一媒體的檔名");
+      const lines = [`FILE "${name}" WAVE`];
+      Array.from(rows.children).forEach((row, index) => {
+        const [title, start, end] = Array.from(row.querySelectorAll("input"), (input) => input.value.trim());
+        lines.push(`  TRACK ${String(index + 1).padStart(2, "0")} AUDIO`);
+        lines.push(`    TITLE "${(title || `第 ${index + 1} 段`).replace(/"/g, "＂")}"`);
+        lines.push(`    INDEX 01 ${SegmentCue.stamp(frames(start))}`);
+        if (end) lines.push(`    REM IINA_END ${SegmentCue.stamp(frames(end))}`);
+      });
+      const content = lines.join("\n") + "\n";
+      SegmentCue.parse(content);
+      const url = URL.createObjectURL(new Blob([content], { type: "text/plain;charset=utf-8" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = name + ".cue";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      status.textContent = `已產生 ${link.download}`;
+    } catch (error) { status.textContent = error.message; }
+  };
+  add();
+</script>
+</html>

@@ -1,6 +1,200 @@
 /* global iina, setInterval, setTimeout */
 
 const { core, event, file, global, menu, mpv, playlist, preferences, console } = iina;
+const { parse: parseCue, stamp: cueStamp, append: appendCue, remove: removeCue } = require("./cue.js");
+let cueDraft = null;
+let cueEndMenuItem;
+let cueStatus = "";
+let cueSegments = [];
+let cuePlaybackMenuIndex = null;
+let cueModeMenuItem;
+
+function refreshCueSegments() {
+  const path = safeRead(() => mpv.getString("path"), "");
+  cueSegments = [];
+  try {
+    if (path && path.startsWith("/") && file.exists(`${path}.cue`)) {
+      const cue = parseCue(file.read(`${path}.cue`));
+      if (cue.filename !== path.split("/").pop()) throw new Error("CUE 的 FILE 與目前媒體不符");
+      cueSegments = cue.tracks.map((track, index) => ({ number: index + 1, title: track.title, start: track.start }));
+    }
+  } catch (error) {
+    console.warn(`無法顯示 CUE 段落：${String(error)}`);
+  }
+  if (cuePlaybackMenuIndex === null) return;
+  try {
+    while (menu.items().length > cuePlaybackMenuIndex) menu.removeAt(cuePlaybackMenuIndex);
+    const item = menu.item("播放 CUE 段落", null, { enabled: cueSegments.length > 0 });
+    item.addSubmenuItem(menu.item("播放／繼續段落", cueMenuAction(() => runCommand("segment_resume", {}))));
+    item.addSubmenuItem(menu.item("暫停段落", cueMenuAction(() => runCommand("segment_pause", {}))));
+    const loopMenu = menu.item("段落循環方式");
+    for (const [mode, label] of [["none", "播完暫停"], ["single", "單段循環"], ["playlist", "清單循環"]]) {
+      loopMenu.addSubmenuItem(menu.item(label, () => runCommand("segment_loop", { mode }),
+        { selected: mode === segmentLoopMode }));
+    }
+    item.addSubmenuItem(loopMenu);
+    const deletion = menu.item("刪除 CUE 段落", null, { enabled: cueSegments.length > 0 });
+    const expectedUrl = safeRead(() => core.status.url, "");
+    for (const segment of cueSegments) {
+      item.addSubmenuItem(menu.item(`段落 ${segment.number}`, cueMenuAction(() => {
+        if (mpv.getString("path") !== path) throw new Error("媒體已切換，請重新選擇段落");
+        runCommand("play_segment", { path, segment: segment.number });
+      })));
+      const choice = menu.item(`段落 ${segment.number}`);
+      choice.addSubmenuItem(menu.item(`確認刪除段落 ${segment.number}`, cueMenuAction(() => {
+        deleteCueSegment({ segment: segment.number, start: segment.start, expectedUrl });
+      })));
+      deletion.addSubmenuItem(choice);
+    }
+    menu.addItem(item);
+    menu.addItem(deletion);
+    menu.forceUpdate();
+  } catch (error) {
+    console.warn(`無法更新 CUE 選單：${String(error)}`);
+  }
+}
+
+function deleteCueSegment(args) {
+  if (cueDraft) throw new Error("請先儲存或取消目前的段落標記");
+  if (pendingSegment || activeSegment !== null) throw new Error("請先讓目前的段落播放結束或停止");
+  if (args.expectedUrl !== core.status.url) throw new Error("媒體已切換，請重新選擇段落");
+  const { path } = cuePosition();
+  const cuePath = `${path}.cue`;
+  const original = file.read(cuePath);
+  const cue = parseCue(original);
+  const number = Number(args.segment);
+  if (cue.filename !== path.split("/").pop() || cue.tracks[number - 1]?.start !== args.start) {
+    throw new Error("CUE 已變更，請重新選擇要刪除的段落");
+  }
+  const content = removeCue(original, number);
+  file.write(cuePath, content);
+  if (file.read(cuePath) !== content) throw new Error("無法確認 CUE 已儲存");
+  finishedSegmentEnd = null;
+  refreshCueSegments();
+  cueStatus = `已刪除段落 ${number}`;
+  core.osd(cueStatus);
+}
+
+function cuePosition() {
+  const path = mpv.getString("path");
+  const seconds = mpv.getNumber("time-pos");
+  if (!path || !path.startsWith("/") || !file.exists(path) ||
+      !Number.isFinite(seconds) || seconds < 0 || core.status.idle) {
+    throw new Error("請先開啟本機音訊或影片");
+  }
+  return { path, frames: Math.round(seconds * 75) };
+}
+
+function cueMenuAction(action, reportFailure = false) {
+  return () => {
+    try { action(); }
+    catch (error) {
+      cueStatus = error.message || String(error);
+      core.osd(cueStatus);
+      if (reportFailure) throw error;
+    }
+  };
+}
+
+function beginCueSegment() {
+  if (cueDraft) throw new Error("請先標記目前段落的終點，或取消標記");
+  const { path, frames } = cuePosition();
+  const filename = path.split("/").pop();
+  const cuePath = `${path}.cue`;
+  const original = file.exists(cuePath) ? file.read(cuePath) : null;
+  const cue = original === null ? null : parseCue(original);
+  if (cue && cue.filename !== filename) throw new Error("CUE 的 FILE 與目前媒體不符");
+  const tracks = cue ? cue.tracks : [];
+  if (tracks.length && frames <= tracks[tracks.length - 1].start) {
+    throw new Error("新增段落的起點須晚於上一段的起點");
+  }
+  cueDraft = { path, filename, cuePath, original, start: frames, number: tracks.length + 1 };
+  cueEndMenuItem.title = `第 ${cueDraft.number} 段終點（儲存 CUE）`;
+  cueStatus = `已標記第 ${cueDraft.number} 段起點 ${cueStamp(frames)}`;
+  core.osd(cueStatus);
+}
+
+function clearCueDraft() {
+  cueDraft = null;
+  if (cueEndMenuItem) cueEndMenuItem.title = "標記段落終點（儲存 CUE）";
+}
+
+function saveCueSegment() {
+  if (!cueDraft) throw new Error("請先按「增加段落」");
+  const { path, frames } = cuePosition();
+  const draft = cueDraft;
+  if (path !== draft.path) throw new Error("請返回標記起點的媒體檔");
+  const current = file.exists(draft.cuePath) ? file.read(draft.cuePath) : null;
+  if (current !== draft.original) throw new Error("CUE 已變更，請取消並重新標記起點");
+  const content = appendCue(current, draft.filename, draft.number, draft.start, frames);
+  file.write(draft.cuePath, content);
+  if (file.read(draft.cuePath) !== content) throw new Error("無法確認 CUE 已儲存");
+  clearCueDraft();
+  refreshCueSegments();
+  cueStatus = `第 ${draft.number} 段已儲存 ${cueStamp(draft.start)} – ${cueStamp(frames)}`;
+  core.osd(cueStatus);
+}
+
+function cancelCueSegment() {
+  clearCueDraft();
+  cueStatus = "已取消段落標記";
+  core.osd(cueStatus);
+}
+let pendingSegment = null;
+let activeSegment = null;
+let finishedSegmentEnd = null;
+let segmentLoopMode = "none";
+
+function startSegment(segment) {
+  const duration = core.status.duration;
+  const end = segment.end ?? duration;
+  if (!Number.isFinite(end) || end <= segment.start ||
+      (Number.isFinite(duration) && end > duration + 1 / 75)) {
+    throw new Error("段落超出媒體長度，或末段缺少結束時間");
+  }
+  playbackFinished = false;
+  finishedSegmentEnd = null;
+  mpv.command("seek", [String(segment.start), "absolute+exact"]);
+  activeSegment = Math.min(end, duration ?? end);
+  core.resume();
+  monitorSegment(segment);
+}
+
+function finishSegment() {
+  const end = activeSegment;
+  if (end === null) return;
+  activeSegment = null;
+  if (segmentLoopMode !== "none") {
+    const next = segmentLoopMode === "single" ? segmentRequest.number
+      : segmentRequest.number % segmentRequest.count + 1;
+    try {
+      runCommand("play_segment", { path: segmentRequest.path, segment: next });
+      return;
+    } catch (error) {
+      cueStatus = error.message || String(error);
+      core.osd(cueStatus);
+    }
+  }
+  finishedSegmentEnd = end;
+  core.pause();
+  mpv.command("seek", [String(end), "absolute+exact"]);
+  publishState();
+}
+
+function monitorSegment(segment) {
+  setTimeout(() => {
+    if (segment !== segmentRequest || activeSegment === null) return;
+    if (safeRead(() => mpv.getFlag("seeking"), false)) {
+      monitorSegment(segment);
+      return;
+    }
+    const position = safeRead(() => mpv.getNumber("time-pos"), null);
+    if (Number.isFinite(position) && position >= activeSegment) finishSegment();
+    else monitorSegment(segment);
+  }, 30);
+}
+
+let segmentRequest = null;
 
 let playbackFinished = false;
 let seekToStartOnNextFile = false;
@@ -17,7 +211,13 @@ function installMainMenu() {
   menu.addItem(menu.separator());
   mainMenuStatus = menu.item("目前視窗：外掛已載入", null, { enabled:false });
   menu.addItem(mainMenuStatus);
+  cueModeMenuItem = menu.item("目前模式：檔案模式", null, { enabled:false });
+  menu.addItem(cueModeMenuItem);
+  cueEndMenuItem = menu.item("標記段落終點（儲存 CUE）", cueMenuAction(saveCueSegment));
   [
+    menu.item("增加段落（標記起點）", cueMenuAction(beginCueSegment)),
+    cueEndMenuItem,
+    menu.item("取消段落標記", cueMenuAction(cancelCueSegment)),
     menu.item("播放／暫停", () => runCommand("toggle_play_pause", {})),
     menu.item("停止", () => runCommand("stop", {})),
     menu.item("上一個", () => runCommand("playlist_previous", {})),
@@ -27,6 +227,7 @@ function installMainMenu() {
     menu.item("靜音／取消靜音", () => runCommand("toggle_mute", {})),
     menu.item("切換全螢幕", () => runCommand("toggle_fullscreen", {}))
   ].forEach((item) => menu.addItem(item));
+  cuePlaybackMenuIndex = menu.items().length;
 }
 
 try { installMainMenu(); } catch (error) { console.warn(`Companion Remote menu setup failed: ${String(error)}`); }
@@ -154,9 +355,21 @@ function currentState() {
   const idle = safeRead(() => core.status.idle, true);
   const playlistPosition = safeRead(() => mpv.getNumber("playlist-pos"), -1);
   const playlistCount = safeRead(() => mpv.getNumber("playlist-count"), 0);
+  const segmentEnd = activeSegment ?? (paused ? finishedSegmentEnd : null);
+  const segmentDuration = segmentEnd === null ? 0 : segmentEnd - segmentRequest.start;
+  const segmentElapsed = segmentDuration <= 0 ? 0 : activeSegment === null
+    ? segmentDuration
+    : Math.max(0, Math.min(segmentDuration, (position ?? segmentRequest.start) - segmentRequest.start));
 
   return {
     playback: idle ? "idle" : paused ? "paused" : "playing",
+    segmentPlayback: !idle && segmentDuration > 0 ? {
+      number: segmentRequest.number,
+      elapsed: segmentElapsed,
+      duration: segmentDuration,
+      remainingSeconds: Math.ceil(segmentDuration - segmentElapsed),
+    } : null,
+    cueEditor: { segment: cueDraft ? cueDraft.number : null, status: cueStatus, segments: cueSegments, loopMode: segmentLoopMode },
     paused,
     idle,
     position,
@@ -200,6 +413,8 @@ function currentState() {
 function publishState() {
   try {
     const state = currentState();
+    const modeTitle = state.segmentPlayback ? "目前模式：段落模式" : "目前模式：檔案模式";
+    if (cueModeMenuItem && cueModeMenuItem.title !== modeTitle) cueModeMenuItem.title = modeTitle;
     const label = safeRead(() => global.getLabel(), "") || state.title || state.filename || "IINA 播放視窗";
     global.postMessage("player-state", { playerKey, label, state });
     refreshMainMenu(state);
@@ -252,7 +467,74 @@ function enterFullscreenOnScreen(screenNumber) {
 }
 
 function runCommand(command, args) {
+  if (["play", "toggle_play_pause", "seek_absolute", "seek_relative", "set_position_percent"].includes(command)) {
+    finishedSegmentEnd = null;
+  }
+  if (["open", "stop", "close_window", "playlist_play", "playlist_next", "playlist_previous"].includes(command)) {
+    pendingSegment = null;
+    activeSegment = null;
+    finishedSegmentEnd = null;
+  }
   switch (command) {
+    case "segment_exit":
+      pendingSegment = null;
+      activeSegment = null;
+      finishedSegmentEnd = null;
+      break;
+    case "segment_loop":
+      if (!["none", "single", "playlist"].includes(args.mode)) throw new Error("無效的段落循環方式");
+      segmentLoopMode = args.mode;
+      refreshCueSegments();
+      break;
+    case "segment_resume":
+      if (activeSegment !== null) core.resume();
+      else {
+        const path = safeRead(() => mpv.getString("path"), "");
+        const number = segmentRequest?.path === path ? segmentRequest.number : 1;
+        runCommand("play_segment", { path, segment: number });
+      }
+      break;
+    case "segment_pause":
+      if (activeSegment !== null) core.pause();
+      break;
+    case "cue_delete_segment":
+      cueMenuAction(() => deleteCueSegment(args), true)();
+      break;
+    case "cue_mark_start":
+      cueMenuAction(beginCueSegment, true)();
+      break;
+    case "cue_mark_end":
+      cueMenuAction(saveCueSegment, true)();
+      break;
+    case "cue_cancel":
+      cueMenuAction(cancelCueSegment)();
+      break;
+    case "play_segment": {
+      const currentPath = safeRead(() => mpv.getString("path"), "");
+      if (args.path === undefined && args.expectedUrl !== core.status.url) {
+        throw new Error("媒體已切換，請重新選擇段落");
+      }
+      const path = args.path === undefined ? currentPath : resolveOpenTarget(requireString(args.path, "path"));
+      if (!path || !path.startsWith("/") || !file.exists(path)) throw new Error("找不到本機媒體檔");
+      const { filename, tracks } = parseCue(file.read(`${path}.cue`));
+      if (filename !== path.split("/").pop()) throw new Error("CUE 的 FILE 必須與媒體檔名相同");
+      const index = Number(args.segment);
+      const track = Number.isSafeInteger(index) && index > 0 ? tracks[index - 1] : null;
+      if (!track) throw new Error("找不到指定段落");
+      const segment = { path, number: index, count: tracks.length, start: track.start / 75, end: track.end === null ? null : track.end / 75 };
+      pendingSegment = null;
+      activeSegment = null;
+      finishedSegmentEnd = null;
+      segmentRequest = segment;
+      seekToStartOnNextFile = false;
+      if (mpv.getString("path") === path && !core.status.idle) startSegment(segment);
+      else {
+        pendingSegment = segment;
+        core.open(path);
+        setTimeout(() => { if (pendingSegment === segment) pendingSegment = null; }, 15000);
+      }
+      break;
+    }
     case "play":
       core.resume();
       break;
@@ -289,6 +571,9 @@ function runCommand(command, args) {
       if (!Number.isFinite(duration) || duration <= 0) {
         throw new Error("Current media has no known duration");
       }
+      pendingSegment = null;
+      activeSegment = null;
+      finishedSegmentEnd = null;
       core.seekTo(duration * percent / 100);
       break;
     }
@@ -455,6 +740,8 @@ safeOn("iina.window-did-close", () => global.postMessage("player-closed", { play
 ].forEach((eventName) => safeOn(eventName, publishState));
 
 safeOn("iina.file-started", () => {
+  activeSegment = null;
+  finishedSegmentEnd = null;
   playbackFinished = false;
   if (seekToStartOnNextFile) {
     seekToStartOnNextFile = false;
@@ -466,12 +753,27 @@ safeOn("iina.file-started", () => {
   publishState();
 });
 
-safeOn("iina.file-loaded", () => { refreshDetails(); publishState(); });
+safeOn("iina.file-loaded", () => {
+  const segment = pendingSegment;
+  pendingSegment = null;
+  if (segment && safeRead(() => mpv.getString("path"), "") === segment.path) {
+    try { startSegment(segment); }
+    catch (error) { core.pause(); console.warn(String(error)); }
+  }
+  refreshDetails();
+  refreshCueSegments();
+  publishState();
+});
 safeOn("mpv.track-list.changed", () => { refreshDetails(); publishState(); });
 safeOn("mpv.playlist-count.changed", () => { refreshDetails(); publishState(); });
 
 safeOn("mpv.eof-reached.changed", () => {
   if (!safeRead(() => mpv.getFlag("eof-reached"), false)) return;
+  if (activeSegment !== null) {
+    finishSegment();
+    return;
+  }
+  if (finishedSegmentEnd !== null) return;
   playbackFinished = true;
   publishState();
   if (endBehavior === "close") {
@@ -486,4 +788,5 @@ const stateInterval = Number.isFinite(configuredInterval)
 setInterval(publishState, stateInterval);
 
 refreshDetails();
+refreshCueSegments();
 publishState();

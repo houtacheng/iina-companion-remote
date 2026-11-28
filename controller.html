@@ -12,6 +12,18 @@
   <aside class="side"><div class="brand">IINA Remote</div><div id="players"></div><div class="footer">⌘⇧R 開啟控制台</div></aside>
   <main class="main"><select id="compact-player" class="compact-player"></select><div class="topline"><div class="title" id="title">尚未選擇播放器</div><button class="mode" id="mode">精簡模式</button></div><div class="status" id="status">等待播放器狀態…</div>
     <input id="progress" type="range" min="0" max="100" step="0.1" value="0"><div class="times"><span id="position">--:--</span><span id="remaining">剩餘 --:--</span><span id="duration">--:--</span></div>
+    <div id="cue-mode" class="times">檔案模式</div>
+    <div id="cue-transport" hidden>
+      <button data-command="segment_resume">播放段落</button>
+      <button data-command="segment_pause">暫停段落</button>
+      <select id="segment-loop" aria-label="段落循環方式">
+        <option value="none">播完暫停</option><option value="single">單段循環</option><option value="playlist">清單循環</option>
+      </select>
+    </div>
+    <div id="segment-playback" hidden>
+      <progress id="segment-progress" max="1" value="0" aria-label="段落播放進度" style="width:100%"></progress>
+      <div class="times"><span id="segment-position"></span><span id="segment-remaining"></span></div>
+    </div>
     <div class="transport"><button data-command="playlist_previous">⏮</button><button data-command="seek_relative" data-seconds="-10">−10 秒</button><button class="primary" id="play" data-command="toggle_play_pause">▶ 播放</button><button data-command="seek_relative" data-seconds="10">+10 秒</button><button data-command="playlist_next">⏭</button><button data-command="stop">■ 停止</button></div>
     <div class="compact-tools"><span>🔊</span><input id="compact-volume" type="range" min="0" max="200" value="50"><button data-command="toggle_mute">靜音</button><select id="compact-playback-mode"><option value="none">不循環</option><option value="single">單檔循環</option><option value="auto_next">依序播放</option><option value="playlist_loop">清單循環</option><option value="shuffle">隨機播放</option></select><select id="compact-screen"><option value="1">螢幕 1</option><option value="2">螢幕 2</option><option value="3">螢幕 3</option><option value="4">螢幕 4</option></select><button id="compact-fullscreen">全螢幕</button></div>
     <div class="grid">
@@ -36,7 +48,24 @@ function render(){renderPlayers();const p=snapshot.players.find(x=>x.id===select
 function renderList(id,items,active,click){const box=$(id);box.innerHTML='';(items||[]).forEach((x,i)=>{const d=document.createElement('div');d.className='item '+(i===active?'active':'');d.textContent=x.label||x.title||x.filename||('項目 '+(i+1));d.onclick=()=>click(i);box.appendChild(d)});if(!items||!items.length)box.innerHTML='<div class="empty">沒有項目</div>'}
 function escapeHTML(v){const d=document.createElement('div');d.textContent=String(v||'');return d.innerHTML}
 function eventShortcut(event){const names={' ':'SPACE',Enter:'ENTER',Tab:'TAB',Backspace:'BS',Delete:'DEL',ArrowUp:'UP',ArrowDown:'DOWN',ArrowLeft:'LEFT',ArrowRight:'RIGHT',Home:'HOME',End:'END',PageUp:'PGUP',PageDown:'PGDWN'},key=names[event.key]||(/^F(?:[1-9]|1[0-9]|2[0-4])$/.test(event.key)?event.key:(event.key.length===1?event.key.toUpperCase():''));if(!key)return'';const parts=[];if(event.metaKey)parts.push('Meta');if(event.ctrlKey)parts.push('Ctrl');if(event.altKey)parts.push('Alt');if(event.shiftKey)parts.push('Shift');parts.push(key);return parts.join('+')}
-function syncCompactState(){if(!state)return;if(document.activeElement!==$('compact-volume'))$('compact-volume').value=state.volume||0;$('compact-playback-mode').value=state.playbackMode||'auto_next';$('playback-mode').value=state.playbackMode||'auto_next'}
+function syncCompactState(){
+  if(!state)return;
+  if(document.activeElement!==$('compact-volume'))$('compact-volume').value=state.volume||0;
+  $('compact-playback-mode').value=state.playbackMode||'auto_next';
+  $('playback-mode').value=state.playbackMode||'auto_next';
+  const segment=state.segmentPlayback;
+  $('cue-mode').textContent=segment?'段落模式':'檔案模式';
+  $('cue-transport').hidden=!state.cueEditor?.segments?.length;
+  $('segment-loop').value=state.cueEditor?.loopMode||'none';
+  $('segment-playback').hidden=!segment;
+  if(segment){
+    $('segment-progress').max=segment.duration;
+    $('segment-progress').value=segment.elapsed;
+    $('segment-position').textContent='段落 '+segment.number+' · '+fmt(segment.elapsed)+' / '+fmt(Math.round(segment.duration));
+    $('segment-remaining').textContent='段落剩餘 '+fmt(segment.remainingSeconds);
+  }
+}
+$('segment-loop').onchange=()=>command('segment_loop',{mode:$('segment-loop').value});
 document.querySelectorAll('[data-command]').forEach(b=>b.onclick=()=>command(b.dataset.command,b.dataset.seconds?{seconds:Number(b.dataset.seconds)}:{}));$('progress').oninput=()=>dragging=true;$('progress').onchange=()=>{command('set_position_percent',{percent:Number($('progress').value)});dragging=false};$('volume').oninput=()=>{$('volume-value').textContent=$('volume').value};$('volume').onchange=()=>command('set_volume',{volume:Number($('volume').value)});$('speed').onchange=()=>command('set_speed',{speed:Number($('speed').value)});$('audio').onchange=()=>command('set_track',{trackType:'audio',id:Number($('audio').value)});$('subtitle').onchange=()=>command('set_track',{trackType:'subtitle',id:Number($('subtitle').value)});$('fullscreen').onclick=()=>command('fullscreen_on_screen',{screen:Number($('screen').value)});$('end').onchange=()=>command('set_end_behavior',{behavior:$('end').value});
 $('mode').onclick=()=>{compact=!compact;applyMode()};$('compact-player').onchange=()=>choosePlayer($('compact-player').value);$('compact-volume').onchange=()=>command('set_volume',{volume:Number($('compact-volume').value)});$('compact-playback-mode').onchange=()=>command('set_playback_mode',{mode:$('compact-playback-mode').value});$('playback-mode').onchange=()=>command('set_playback_mode',{mode:$('playback-mode').value});$('compact-fullscreen').onclick=()=>command('fullscreen_on_screen',{screen:Number($('compact-screen').value)});applyMode();
 iina.onMessage('snapshot',data=>{snapshot=data||snapshot;if(!selected||!snapshot.players.some(p=>p.id===selected))selected=snapshot.selectedPlayerId||snapshot.players[0]?.id||null;render();syncCompactState()});iina.onMessage('player-state',data=>{const p=snapshot.players.find(x=>x.id===data.playerId);if(p){p.state=data.state;p.label=data.label||p.label}else snapshot.players.push({id:data.playerId,label:data.label,state:data.state});if(data.playerId===selected){state=data.state;render();syncCompactState()}});iina.onMessage('command-result',data=>{if(data.playerId===selected&&data.state){state=data.state;render();syncCompactState()}});post('ready',{visible:!document.hidden});
